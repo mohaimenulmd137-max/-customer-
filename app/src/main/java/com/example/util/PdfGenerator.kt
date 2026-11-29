@@ -96,6 +96,16 @@ class PdfGenerator(private val context: Context) {
             textSize = 8.5f
             color = Color.parseColor("#64748B")
         }
+        val debitPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(bengaliTypeface, Typeface.BOLD)
+            textSize = 9.2f
+            color = Color.parseColor("#B83B3B")
+        }
+        val creditPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(bengaliTypeface, Typeface.BOLD)
+            textSize = 9.2f
+            color = Color.parseColor("#0B6E4F")
+        }
         val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#CBD5E1")
             strokeWidth = 0.8f
@@ -161,12 +171,19 @@ class PdfGenerator(private val context: Context) {
             }
         }
 
-        fun drawWrappedText(text: String, paint: TextPaint, width: Float, xOffset: Float = 0f, advanceY: Boolean = true): Float {
+        fun drawWrappedText(
+            text: String,
+            paint: TextPaint,
+            width: Float,
+            xOffset: Float = 0f,
+            advanceY: Boolean = true,
+            alignment: Layout.Alignment = Layout.Alignment.ALIGN_NORMAL
+        ): Float {
             recordedLines.add(text)
             val safeText = text.ifEmpty { " " }
             val c = canvas ?: return if (advanceY) { y += 14f; 14f } else 14f
             val layout = StaticLayout.Builder.obtain(safeText, 0, safeText.length, paint, width.toInt().coerceAtLeast(20))
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setAlignment(alignment)
                 .setLineSpacing(2f, 1f)
                 .setIncludePad(false)
                 .build()
@@ -357,13 +374,13 @@ class PdfGenerator(private val context: Context) {
     }
 
     /**
-     * Generates a strictly isolated, simple date-wise PDF for a single customer.
+     * Generates a strictly isolated, simple 5-column khata-style PDF for a single customer.
      */
     fun generateCustomerLedgerPdf(
         customer: CustomerEntity,
         entries: List<CustomerLedgerEntry>,
         settings: AppSettingsEntity,
-        periodLabel: String = "সম্পূর্ণ হিসাব কাল",
+        periodLabel: String = "চলতি খাতা",
         targetFile: File? = null,
         summaryOpeningPaisa: Long? = null,
         summaryCreditPaisa: Long? = null,
@@ -376,80 +393,317 @@ class PdfGenerator(private val context: Context) {
         val docTitle = "কাস্টমার খাতা: ${customer.name}"
         w.startNewPage(docTitle)
 
-        val openBal = summaryOpeningPaisa ?: customer.openingBalancePaisa
-        val totalCr = summaryCreditPaisa ?: customer.totalCreditPaisa
-        val totalPd = summaryPaidPaisa ?: customer.totalPaymentsPaisa
         val netBal = summaryBalancePaisa ?: customer.currentBalancePaisa
 
         w.drawKeyValueRow("কাস্টমারের নাম:", customer.name, docTitle, boldValue = true)
         if (customer.address.isNotBlank()) w.drawKeyValueRow("ঠিকানা / গ্রাম:", customer.address, docTitle)
         if (customer.mobile.isNotBlank()) w.drawKeyValueRow("মোবাইল:", customer.mobile, docTitle)
-        w.drawKeyValueRow("সময়কাল:", periodLabel, docTitle)
+        w.drawKeyValueRow("হিসাব কাল:", periodLabel, docTitle)
+        w.drawKeyValueRow(
+            "বর্তমান নিট বকেয়া:",
+            CurrencyUtils.formatBdt(netBal, settings.currencySymbol),
+            docTitle,
+            boldValue = true
+        )
         w.drawDivider()
-        if (openBal > 0L) {
-            w.drawKeyValueRow("পূর্বের জের:", CurrencyUtils.formatBdt(openBal, settings.currencySymbol), docTitle)
+
+        val cDateW = contentWidth * 0.14f
+        val cDescW = contentWidth * 0.34f
+        val cDebitW = contentWidth * 0.17f
+        val cCreditW = contentWidth * 0.17f
+        val cBalW = contentWidth * 0.18f
+
+        val xDate = 2f
+        val xDesc = cDateW + 2f
+        val xDebit = cDateW + cDescW
+        val xCredit = cDateW + cDescW + cDebitW
+        val xBal = cDateW + cDescW + cDebitW + cCreditW
+
+        fun drawTableHeader() {
+            w.ensureSpace(26f, docTitle)
+            w.canvas?.drawRect(margin, w.y - 2f, pageWidth - margin, w.y + 18f, w.headerBgPaint)
+            w.drawWrappedText("তারিখ", w.boldBodyPaint, cDateW - 2f, xDate, advanceY = false)
+            w.drawWrappedText("বিবরণ", w.boldBodyPaint, cDescW - 4f, xDesc, advanceY = false)
+            w.drawWrappedText("বাকি +", w.boldBodyPaint, cDebitW - 4f, xDebit, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+            w.drawWrappedText("জমা -", w.boldBodyPaint, cCreditW - 4f, xCredit, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+            w.drawWrappedText("জের", w.boldBodyPaint, cBalW - 4f, xBal, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+            w.y += 20f
+            w.canvas?.drawLine(margin, w.y, pageWidth - margin, w.y, w.linePaint)
+            w.y += 4f
         }
-        w.drawKeyValueRow("মোট বাকি:", CurrencyUtils.formatBdt(totalCr, settings.currencySymbol), docTitle)
-        w.drawKeyValueRow("মোট জমা:", CurrencyUtils.formatBdt(totalPd, settings.currencySymbol), docTitle)
-        w.drawKeyValueRow("বর্তমান মোট বাকি:", CurrencyUtils.formatBdt(netBal, settings.currencySymbol), docTitle, boldValue = true)
-        w.drawDivider()
 
-        w.drawWrappedText("তারিখ অনুযায়ী বাকি ও জমার হিসাব", w.sectionPaint, contentWidth)
-        w.y += 4f
+        drawTableHeader()
 
+        data class PdfLedgerRow(
+            val date: String,
+            val desc: String,
+            val baki: String,
+            val joma: String,
+            val bal: String
+        )
+
+        val rows = mutableListOf<PdfLedgerRow>()
         val chronological = entries.sortedBy { it.timestamp }
-        if (chronological.isEmpty()) {
-            w.drawWrappedText("কোনো লেনদেন পাওয়া যায়নি।", w.mutedPaint, contentWidth)
-        } else {
-            for (entry in chronological) {
-                val dateHeader = "${CurrencyUtils.formatDateBn(entry.timestamp)} (${CurrencyUtils.weekdayBn(entry.timestamp)})"
-                val leftText: String
-                val rightText = "বাকি জের: ${CurrencyUtils.formatBdt(entry.runningBalancePaisa, settings.currencySymbol)}"
-                var boldRight = false
-
-                when (entry) {
-                    is CustomerLedgerEntry.MemoEntry -> {
-                        val m = entry.memoWithItems.memo
-                        val statusTag = if (m.isCancelled) " [বাতিল]" else ""
-                        val noteSuffix = if (m.notes.isNotBlank()) " — ${m.notes}" else ""
-                        leftText = when {
-                            m.outstandingPaisa > 0L && m.paidPaisa > 0L ->
-                                "বাকি: +${CurrencyUtils.formatBdt(m.outstandingPaisa, settings.currencySymbol)}, নগদ জমা: ${CurrencyUtils.formatBdt(m.paidPaisa, settings.currencySymbol)}$statusTag$noteSuffix"
-                            m.outstandingPaisa > 0L ->
-                                "বাকি: +${CurrencyUtils.formatBdt(m.outstandingPaisa, settings.currencySymbol)}$statusTag$noteSuffix"
-                            else ->
-                                "নগদ বিল: ${CurrencyUtils.formatBdt(m.grandTotalPaisa, settings.currencySymbol)}$statusTag$noteSuffix"
-                        }
-                    }
-                    is CustomerLedgerEntry.QuickCreditEntry -> {
-                        val c = entry.credit
-                        val statusTag = if (c.isReversed) " [বাতিল]" else ""
-                        val kindLabel = if (c.sourceType == CreditSourceType.OPENING_CARRYOVER) "পূর্বের জের" else "বাকি"
-                        val notePart = c.notes.ifBlank {
-                            if (c.description.isNotBlank() && c.description != "দ্রুত বাকি" && c.description != "পূর্বের / প্রারম্ভিক বাকি") c.description else ""
-                        }
-                        val noteSuffix = if (notePart.isNotBlank()) " — $notePart" else ""
-                        leftText = "$kindLabel: +${CurrencyUtils.formatBdt(c.amountPaisa, settings.currencySymbol)}$statusTag$noteSuffix"
-                    }
-                    is CustomerLedgerEntry.PaymentEntry -> {
-                        val p = entry.payment
-                        val statusTag = if (p.isReversed) " [বাতিল]" else ""
-                        val label = if (p.notes.contains("হালখাতা")) "হালখাতা জমা" else "জমা"
-                        val noteSuffix = if (p.notes.isNotBlank() && p.notes != "হালখাতা জমা") " — ${p.notes}" else ""
-                        leftText = "$label: -${CurrencyUtils.formatBdt(p.amountPaisa, settings.currencySymbol)}$statusTag$noteSuffix"
-                        boldRight = true
+        for (entry in chronological) {
+            val shortDate = CurrencyUtils.formatShortDateBn(entry.timestamp)
+            when (entry) {
+                is CustomerLedgerEntry.MemoEntry -> {
+                    val m = entry.memoWithItems.memo
+                    val cancelled = if (m.isCancelled) " [বাতিল]" else ""
+                    if (m.outstandingPaisa > 0L && m.paidPaisa > 0L) {
+                        val balAfterBill = entry.runningBalancePaisa + if (m.isCancelled) 0L else m.paidPaisa
+                        rows.add(
+                            PdfLedgerRow(
+                                date = shortDate,
+                                desc = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelled",
+                                baki = "+${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)}",
+                                joma = "",
+                                bal = CurrencyUtils.formatCompactNumberBn(balAfterBill)
+                            )
+                        )
+                        rows.add(
+                            PdfLedgerRow(
+                                date = shortDate,
+                                desc = "নগদ জমা (মেমো)$cancelled",
+                                baki = "",
+                                joma = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
+                                bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
+                            )
+                        )
+                    } else if (m.outstandingPaisa > 0L) {
+                        rows.add(
+                            PdfLedgerRow(
+                                date = shortDate,
+                                desc = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelled",
+                                baki = "+${CurrencyUtils.formatCompactNumberBn(m.outstandingPaisa)}",
+                                joma = "",
+                                bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
+                            )
+                        )
+                    } else {
+                        rows.add(
+                            PdfLedgerRow(
+                                date = shortDate,
+                                desc = "${m.notes.ifBlank { "নগদ ক্রয়" }}$cancelled",
+                                baki = "",
+                                joma = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
+                                bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
+                            )
+                        )
                     }
                 }
+                is CustomerLedgerEntry.QuickCreditEntry -> {
+                    val c = entry.credit
+                    val cancelled = if (c.isReversed) " [বাতিল]" else ""
+                    val desc = if (c.sourceType == CreditSourceType.OPENING_CARRYOVER) {
+                        "পূর্বের বাকি$cancelled"
+                    } else {
+                        "${c.notes.ifBlank { c.description.ifBlank { "দ্রুত বাকি" } }}$cancelled"
+                    }
+                    rows.add(
+                        PdfLedgerRow(
+                            date = shortDate,
+                            desc = desc,
+                            baki = "+${CurrencyUtils.formatCompactNumberBn(c.amountPaisa)}",
+                            joma = "",
+                            bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
+                        )
+                    )
+                }
+                is CustomerLedgerEntry.PaymentEntry -> {
+                    val p = entry.payment
+                    val cancelled = if (p.isReversed) " [বাতিল]" else ""
+                    val base = when {
+                        p.notes.isBlank() -> "নগদ জমা"
+                        p.notes.trim() == "হালখাতা জমা" -> "হালখাতা জমা"
+                        else -> p.notes
+                    }
+                    rows.add(
+                        PdfLedgerRow(
+                            date = shortDate,
+                            desc = "$base$cancelled",
+                            baki = "",
+                            joma = "-${CurrencyUtils.formatCompactNumberBn(p.amountPaisa)}",
+                            bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
+                        )
+                    )
+                }
+            }
+        }
 
-                val neededH = w.measureTextHeight(dateHeader, w.mutedPaint, contentWidth) +
-                    maxOf(
-                        w.measureTextHeight(leftText, w.bodyPaint, contentWidth * 0.55f),
-                        w.measureTextHeight(rightText, if (boldRight) w.boldBodyPaint else w.bodyPaint, contentWidth * 0.43f)
-                    ) + 18f
-                w.ensureSpace(neededH, docTitle)
-                w.drawWrappedText(dateHeader, w.mutedPaint, contentWidth)
-                w.drawKeyValueRow(leftText, rightText, docTitle, boldValue = boldRight)
-                w.drawDivider()
+        if (rows.isEmpty()) {
+            w.drawWrappedText("কোনো লেনদেন পাওয়া যায়নি।", w.mutedPaint, contentWidth)
+        } else {
+            for (r in rows) {
+                val h = maxOf(
+                    w.measureTextHeight(r.date, w.mutedPaint, cDateW - 2f),
+                    w.measureTextHeight(r.desc, w.bodyPaint, cDescW - 4f),
+                    w.measureTextHeight(r.baki.ifEmpty { " " }, w.debitPaint, cDebitW - 4f),
+                    w.measureTextHeight(r.joma.ifEmpty { " " }, w.creditPaint, cCreditW - 4f),
+                    w.measureTextHeight(r.bal, w.boldBodyPaint, cBalW - 4f)
+                ) + 6f
+                if (w.y + h > pageHeight - 48f) {
+                    w.startNewPage(docTitle)
+                    drawTableHeader()
+                }
+                val h1 = w.drawWrappedText(r.date, w.mutedPaint, cDateW - 2f, xDate, advanceY = false)
+                val h2 = w.drawWrappedText(r.desc, w.bodyPaint, cDescW - 4f, xDesc, advanceY = false)
+                val h3 = if (r.baki.isNotEmpty()) {
+                    w.drawWrappedText(r.baki, w.debitPaint, cDebitW - 4f, xDebit, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+                } else 0f
+                val h4 = if (r.joma.isNotEmpty()) {
+                    w.drawWrappedText(r.joma, w.creditPaint, cCreditW - 4f, xCredit, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+                } else 0f
+                val h5 = w.drawWrappedText(r.bal, w.boldBodyPaint, cBalW - 4f, xBal, advanceY = false, alignment = Layout.Alignment.ALIGN_OPPOSITE)
+                w.y += maxOf(h1, h2, h3, h4, h5) + 4f
+                w.canvas?.drawLine(margin, w.y, pageWidth - margin, w.y, w.linePaint)
+                w.y += 3f
+            }
+        }
+
+        return w.saveToFile(file)
+    }
+
+    data class HalKhataStatusPdfRow(
+        val name: String,
+        val address: String,
+        val mobile: String,
+        val isTemporary: Boolean,
+        val halKhataPaidPaisa: Long,
+        val remainingBalancePaisa: Long,
+        val lastDateMillis: Long?
+    )
+
+    fun generateHalKhataStatusListPdf(
+        title: String,
+        periodName: String,
+        isCompletedList: Boolean,
+        rows: List<HalKhataStatusPdfRow>,
+        settings: AppSettingsEntity
+    ): File {
+        val tag = if (isCompletedList) "done" else "pending"
+        val file = File(getOutputDir(), "halkhata_${tag}_${System.currentTimeMillis()}.pdf")
+        val w = PdfCanvasWriter(settings)
+        w.startNewPage(title)
+
+        val cur = settings.currencySymbol
+        w.drawKeyValueRow("হালখাতা কাল:", periodName, title)
+        w.drawKeyValueRow(
+            if (isCompletedList) "হালখাতা করেছে মোট:" else "হালখাতা করেনি মোট:",
+            "${CurrencyUtils.toBengaliDigits(rows.size.toString())} জন",
+            title,
+            boldValue = true
+        )
+        if (isCompletedList) {
+            w.drawKeyValueRow(
+                "মোট হালখাতা আদায়:",
+                CurrencyUtils.formatBdt(rows.sumOf { it.halKhataPaidPaisa }, cur),
+                title,
+                boldValue = true
+            )
+            w.drawKeyValueRow(
+                "তাদের অবশিষ্ট বাকি:",
+                CurrencyUtils.formatBdt(rows.sumOf { it.remainingBalancePaisa }, cur),
+                title
+            )
+        } else {
+            w.drawKeyValueRow(
+                "মোট অনাদায়ী বকেয়া:",
+                CurrencyUtils.formatBdt(rows.sumOf { it.remainingBalancePaisa }, cur),
+                title,
+                boldValue = true
+            )
+        }
+        w.drawDivider()
+
+        val cIdxW = contentWidth * 0.08f
+        val cNameW = contentWidth * 0.42f
+        val cMidW = contentWidth * 0.25f
+        val cEndW = contentWidth * 0.25f
+
+        val xIdx = 2f
+        val xName = cIdxW + 2f
+        val xMid = cIdxW + cNameW
+        val xEnd = cIdxW + cNameW + cMidW
+
+        fun drawHeader() {
+            w.ensureSpace(26f, title)
+            w.canvas?.drawRect(margin, w.y - 2f, pageWidth - margin, w.y + 18f, w.headerBgPaint)
+            w.drawWrappedText("#", w.boldBodyPaint, cIdxW - 2f, xIdx, advanceY = false)
+            w.drawWrappedText("কাস্টমার", w.boldBodyPaint, cNameW - 4f, xName, advanceY = false)
+            w.drawWrappedText(
+                if (isCompletedList) "হালখাতা জমা" else "হালখাতা তারিখ",
+                w.boldBodyPaint,
+                cMidW - 4f,
+                xMid,
+                advanceY = false,
+                alignment = Layout.Alignment.ALIGN_OPPOSITE
+            )
+            w.drawWrappedText(
+                if (isCompletedList) "অবশিষ্ট বাকি" else "বর্তমান বাকি",
+                w.boldBodyPaint,
+                cEndW - 4f,
+                xEnd,
+                advanceY = false,
+                alignment = Layout.Alignment.ALIGN_OPPOSITE
+            )
+            w.y += 20f
+            w.canvas?.drawLine(margin, w.y, pageWidth - margin, w.y, w.linePaint)
+            w.y += 4f
+        }
+
+        drawHeader()
+
+        if (rows.isEmpty()) {
+            w.drawWrappedText("এই তালিকায় কোনো কাস্টমার নেই।", w.mutedPaint, contentWidth)
+        } else {
+            rows.forEachIndexed { idx, r ->
+                val numStr = CurrencyUtils.toBengaliDigits((idx + 1).toString())
+                val sub = listOfNotNull(
+                    if (r.isTemporary) "অস্থায়ী" else null,
+                    r.address.takeIf { it.isNotBlank() },
+                    r.mobile.takeIf { it.isNotBlank() }
+                ).joinToString(" • ")
+                val nameText = if (sub.isNotBlank()) "${r.name}\n$sub" else r.name
+                val midText = if (isCompletedList) {
+                    val datePart = r.lastDateMillis?.let { "\n(${CurrencyUtils.formatShortDateBn(it)})" } ?: ""
+                    "${CurrencyUtils.formatBdt(r.halKhataPaidPaisa, cur)}$datePart"
+                } else {
+                    r.lastDateMillis?.let { CurrencyUtils.formatShortDateBn(it) } ?: "দেননি"
+                }
+                val endText = CurrencyUtils.formatBdt(r.remainingBalancePaisa, cur)
+
+                val rowH = maxOf(
+                    w.measureTextHeight(numStr, w.mutedPaint, cIdxW - 2f),
+                    w.measureTextHeight(nameText, w.bodyPaint, cNameW - 4f),
+                    w.measureTextHeight(midText, if (isCompletedList) w.creditPaint else w.mutedPaint, cMidW - 4f),
+                    w.measureTextHeight(endText, if (r.remainingBalancePaisa > 0L) w.debitPaint else w.boldBodyPaint, cEndW - 4f)
+                ) + 6f
+                if (w.y + rowH > pageHeight - 48f) {
+                    w.startNewPage(title)
+                    drawHeader()
+                }
+                val h1 = w.drawWrappedText(numStr, w.mutedPaint, cIdxW - 2f, xIdx, advanceY = false)
+                val h2 = w.drawWrappedText(nameText, w.bodyPaint, cNameW - 4f, xName, advanceY = false)
+                val h3 = w.drawWrappedText(
+                    midText,
+                    if (isCompletedList) w.creditPaint else w.mutedPaint,
+                    cMidW - 4f,
+                    xMid,
+                    advanceY = false,
+                    alignment = Layout.Alignment.ALIGN_OPPOSITE
+                )
+                val h4 = w.drawWrappedText(
+                    endText,
+                    if (r.remainingBalancePaisa > 0L) w.debitPaint else w.boldBodyPaint,
+                    cEndW - 4f,
+                    xEnd,
+                    advanceY = false,
+                    alignment = Layout.Alignment.ALIGN_OPPOSITE
+                )
+                w.y += maxOf(h1, h2, h3, h4) + 4f
+                w.canvas?.drawLine(margin, w.y, pageWidth - margin, w.y, w.linePaint)
+                w.y += 3f
             }
         }
 

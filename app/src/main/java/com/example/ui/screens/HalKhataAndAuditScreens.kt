@@ -41,9 +41,18 @@ private sealed class HalKhataListEntry {
     abstract val mobile: String
     abstract val balancePaisa: Long
     abstract val totalPaidPaisa: Long
+    abstract val halKhataPaidPaisa: Long
+    abstract val halKhataDateMillis: Long?
+    abstract val lastTxMillis: Long?
     abstract val isTemporary: Boolean
 
-    data class Permanent(val customer: CustomerEntity) : HalKhataListEntry() {
+    val didHalKhata: Boolean get() = halKhataPaidPaisa > 0L
+
+    data class Permanent(
+        val customer: CustomerEntity,
+        override val halKhataPaidPaisa: Long,
+        override val halKhataDateMillis: Long?
+    ) : HalKhataListEntry() {
         override val key: String = "perm_${customer.id}"
         override val name: String = customer.name
         override val code: String = customer.customerCode
@@ -51,10 +60,15 @@ private sealed class HalKhataListEntry {
         override val mobile: String = customer.mobile
         override val balancePaisa: Long = customer.currentBalancePaisa
         override val totalPaidPaisa: Long = customer.totalPaymentsPaisa
+        override val lastTxMillis: Long? = customer.lastTransactionDate
         override val isTemporary: Boolean = false
     }
 
-    data class Temporary(val temp: TemporaryCustomerEntity) : HalKhataListEntry() {
+    data class Temporary(
+        val temp: TemporaryCustomerEntity,
+        override val halKhataPaidPaisa: Long,
+        override val halKhataDateMillis: Long?
+    ) : HalKhataListEntry() {
         override val key: String = "temp_${temp.id}"
         override val name: String = temp.name
         override val code: String = temp.tempCode
@@ -62,13 +76,15 @@ private sealed class HalKhataListEntry {
         override val mobile: String = temp.mobile
         override val balancePaisa: Long = temp.outstandingPaisa
         override val totalPaidPaisa: Long = temp.totalPaidPaisa
+        override val lastTxMillis: Long? = temp.updatedAt
         override val isTemporary: Boolean = true
     }
 }
 
 private enum class HalKhataFilter(val labelBn: String) {
     ALL("সব কাস্টমার"),
-    WITH_DEBT("বাকি আছে"),
+    DONE("হালখাতা করেছে"),
+    NOT_DONE("হালখাতা করেনি"),
     ZERO_DEBT("শূন্য বাকি"),
     TEMPORARY("অস্থায়ী")
 }
@@ -80,6 +96,7 @@ fun HalKhataScreen(
     customers: List<CustomerEntity>,
     tempCustomers: List<TemporaryCustomerEntity>,
     payments: List<PaymentEntity> = emptyList(),
+    tempMemos: List<TemporaryMemoEntity> = emptyList(),
     settings: AppSettingsEntity,
     isSubmitting: Boolean,
     pdfGenerator: PdfGenerator,
@@ -109,47 +126,82 @@ fun HalKhataScreen(
     var inspectedPeriod by remember { mutableStateOf<HalKhataPeriodEntity?>(null) }
     var previewPdfFile by remember { mutableStateOf<File?>(null) }
 
-    val allEntries = remember(customers, tempCustomers) {
-        val permEntries = customers.map { HalKhataListEntry.Permanent(it) }
+    val activePeriodId = activePeriod?.id
+    val periodStartMillis = activePeriod?.startDate ?: 0L
+
+    val allEntries = remember(customers, tempCustomers, payments, tempMemos, activePeriodId, periodStartMillis) {
+        val permPaymentsByCustomer = payments
+            .filter {
+                !it.isReversed &&
+                    (activePeriodId == null || it.halKhataPeriodId == activePeriodId) &&
+                    it.notes.contains("হালখাতা")
+            }
+            .groupBy { it.customerId }
+
+        val tempPaymentsByCustomer = tempMemos
+            .filter {
+                it.type == "PAYMENT" &&
+                    it.createdAt >= periodStartMillis &&
+                    (it.description.contains("হালখাতা") || it.notes.contains("হালখাতা"))
+            }
+            .groupBy { it.tempCustomerId }
+
+        val permEntries = customers.map { c ->
+            val hkPays = permPaymentsByCustomer[c.id].orEmpty()
+            HalKhataListEntry.Permanent(
+                customer = c,
+                halKhataPaidPaisa = hkPays.sumOf { it.amountPaisa },
+                halKhataDateMillis = hkPays.maxOfOrNull { it.createdAt }
+            )
+        }
         val tempEntries = tempCustomers
             .filter { !it.isConverted }
-            .map { HalKhataListEntry.Temporary(it) }
+            .map { t ->
+                val hkPays = tempPaymentsByCustomer[t.id].orEmpty()
+                HalKhataListEntry.Temporary(
+                    temp = t,
+                    halKhataPaidPaisa = hkPays.sumOf { it.paidPaisa },
+                    halKhataDateMillis = hkPays.maxOfOrNull { it.createdAt }
+                )
+            }
         (permEntries + tempEntries)
-            .sortedWith(compareByDescending<HalKhataListEntry> { it.balancePaisa }.thenBy { it.name })
+            .sortedWith(compareByDescending<HalKhataListEntry> { it.balancePaisa }.thenByDescending { it.halKhataPaidPaisa }.thenBy { it.name })
+    }
+
+    val doneEntries = remember(allEntries) {
+        allEntries.filter { it.didHalKhata }.sortedByDescending { it.halKhataDateMillis ?: 0L }
+    }
+    val notDoneEntries = remember(allEntries) {
+        allEntries.filter { !it.didHalKhata && it.balancePaisa > 0L }.sortedByDescending { it.balancePaisa }
     }
 
     val filteredEntries = remember(allEntries, searchQuery, selectedFilter) {
         val q = searchQuery.trim().lowercase()
-        allEntries.filter { entry ->
-            val matchesFilter = when (selectedFilter) {
-                HalKhataFilter.ALL -> true
-                HalKhataFilter.WITH_DEBT -> entry.balancePaisa > 0L
-                HalKhataFilter.ZERO_DEBT -> entry.balancePaisa == 0L
-                HalKhataFilter.TEMPORARY -> entry.isTemporary
-            }
-            val matchesSearch = q.isEmpty() ||
-                entry.name.lowercase().contains(q) ||
+        val base = when (selectedFilter) {
+            HalKhataFilter.ALL -> allEntries
+            HalKhataFilter.DONE -> allEntries.filter { it.didHalKhata }.sortedByDescending { it.halKhataDateMillis ?: 0L }
+            HalKhataFilter.NOT_DONE -> allEntries.filter { !it.didHalKhata && it.balancePaisa > 0L }
+            HalKhataFilter.ZERO_DEBT -> allEntries.filter { it.balancePaisa == 0L }
+            HalKhataFilter.TEMPORARY -> allEntries.filter { it.isTemporary }
+        }
+        if (q.isEmpty()) base
+        else base.filter { entry ->
+            entry.name.lowercase().contains(q) ||
                 entry.address.lowercase().contains(q) ||
                 entry.mobile.lowercase().contains(q)
-            matchesFilter && matchesSearch
         }
     }
 
     val totalDuePaisa = remember(allEntries) { allEntries.sumOf { it.balancePaisa } }
-    val debtorCount = remember(allEntries) { allEntries.count { it.balancePaisa > 0L } }
+    val doneCollectedTotalPaisa = remember(doneEntries) { doneEntries.sumOf { it.halKhataPaidPaisa } }
+    val notDoneDueTotalPaisa = remember(notDoneEntries) { notDoneEntries.sumOf { it.balancePaisa } }
     val todayStart = remember(todayMillis) { CurrencyUtils.startOfDayMillis(todayMillis) }
-    val activePeriodId = activePeriod?.id
     val todayHalKhataCollectedPaisa = remember(payments, todayStart, activePeriodId) {
         payments.filter {
             !it.isReversed &&
                 it.createdAt >= todayStart &&
                 (activePeriodId == null || it.halKhataPeriodId == activePeriodId) &&
                 it.notes.contains("হালখাতা")
-        }.sumOf { it.amountPaisa }
-    }
-    val periodCollectedPaisa = remember(payments, activePeriodId) {
-        payments.filter {
-            !it.isReversed && (activePeriodId == null || it.halKhataPeriodId == activePeriodId)
         }.sumOf { it.amountPaisa }
     }
 
@@ -186,13 +238,13 @@ fun HalKhataScreen(
                     contentPadding = PaddingValues(top = 10.dp, bottom = 36.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Summary strip
+                    // Summary strip + Hal Khata Done vs Not-Done breakdown
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Column {
                                         Text("মোট প্রাপ্য বকেয়া (${CurrencyUtils.formatDateBn(todayMillis)})", style = MaterialTheme.typography.labelMedium)
@@ -204,32 +256,158 @@ fun HalKhataScreen(
                                         )
                                     }
                                     Column(horizontalAlignment = Alignment.End) {
+                                        Text("আজকের হালখাতা জমা", style = MaterialTheme.typography.labelSmall)
                                         Text(
-                                            "মোট কাস্টমার: ${CurrencyUtils.toBengaliDigits(allEntries.size.toString())} জন",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            "বাকি আছে: ${CurrencyUtils.toBengaliDigits(debtorCount.toString())} জন",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            CurrencyUtils.formatBdt(todayHalKhataCollectedPaisa, cur),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
                                         )
                                     }
                                 }
+
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(
-                                        "আজকের হালখাতা জমা: ${CurrencyUtils.formatBdt(todayHalKhataCollectedPaisa, cur)}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        "মোট জমা: ${CurrencyUtils.formatBdt(periodCollectedPaisa, cur)}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+
+                                // Interactive Completed vs Not-Completed summary cards
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { selectedFilter = HalKhataFilter.DONE },
+                                        shape = MaterialTheme.shapes.small,
+                                        color = if (selectedFilter == HalKhataFilter.DONE) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selectedFilter == HalKhataFilter.DONE) 1.5.dp else 1.dp,
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                                        )
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                "হালখাতা করেছে: ${CurrencyUtils.toBengaliDigits(doneEntries.size.toString())} জন",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                "মোট আদায়: ${CurrencyUtils.formatBdt(doneCollectedTotalPaisa, cur)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { selectedFilter = HalKhataFilter.NOT_DONE },
+                                        shape = MaterialTheme.shapes.small,
+                                        color = if (selectedFilter == HalKhataFilter.NOT_DONE) {
+                                            MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selectedFilter == HalKhataFilter.NOT_DONE) 1.5.dp else 1.dp,
+                                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                                        )
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                "হালখাতা করেনি: ${CurrencyUtils.toBengaliDigits(notDoneEntries.size.toString())} জন",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                            Text(
+                                                "বাকি আছে: ${CurrencyUtils.formatBdt(notDoneDueTotalPaisa, cur)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
                                 }
+                            }
+                        }
+                    }
+
+                    // Export Done / Not-Done PDF Lists
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val rows = doneEntries.map {
+                                                PdfGenerator.HalKhataStatusPdfRow(
+                                                    name = it.name,
+                                                    address = it.address,
+                                                    mobile = it.mobile,
+                                                    isTemporary = it.isTemporary,
+                                                    halKhataPaidPaisa = it.halKhataPaidPaisa,
+                                                    remainingBalancePaisa = it.balancePaisa,
+                                                    lastDateMillis = it.halKhataDateMillis
+                                                )
+                                            }
+                                            previewPdfFile = pdfGenerator.generateHalKhataStatusListPdf(
+                                                title = "হালখাতা করেছে — কাস্টমার তালিকা",
+                                                periodName = activePeriod?.name ?: "চলতি হিসাব কাল",
+                                                isCompletedList = true,
+                                                rows = rows,
+                                                settings = settings
+                                            )
+                                        } catch (e: Exception) {
+                                            onMessage("তালিকা পিডিএফ তৈরি করা যায়নি: ${e.message ?: "ত্রুটি"}")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("করেছে তালিকা (${CurrencyUtils.toBengaliDigits(doneEntries.size.toString())})", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val rows = notDoneEntries.map {
+                                                PdfGenerator.HalKhataStatusPdfRow(
+                                                    name = it.name,
+                                                    address = it.address,
+                                                    mobile = it.mobile,
+                                                    isTemporary = it.isTemporary,
+                                                    halKhataPaidPaisa = 0L,
+                                                    remainingBalancePaisa = it.balancePaisa,
+                                                    lastDateMillis = it.lastTxMillis
+                                                )
+                                            }
+                                            previewPdfFile = pdfGenerator.generateHalKhataStatusListPdf(
+                                                title = "হালখাতা করেনি — বকেয়া তালিকা",
+                                                periodName = activePeriod?.name ?: "চলতি হিসাব কাল",
+                                                isCompletedList = false,
+                                                rows = rows,
+                                                settings = settings
+                                            )
+                                        } catch (e: Exception) {
+                                            onMessage("তালিকা পিডিএফ তৈরি করা যায়নি: ${e.message ?: "ত্রুটি"}")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                            ) {
+                                Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("করেনি তালিকা (${CurrencyUtils.toBengaliDigits(notDoneEntries.size.toString())})", maxLines = 1)
                             }
                         }
                     }
@@ -253,17 +431,24 @@ fun HalKhataScreen(
                         )
                     }
 
-                    // Filter chips
+                    // Filter chips with counts
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             HalKhataFilter.entries.forEach { f ->
+                                val countLabel = when (f) {
+                                    HalKhataFilter.ALL -> "${f.labelBn} (${CurrencyUtils.toBengaliDigits(allEntries.size.toString())})"
+                                    HalKhataFilter.DONE -> "${f.labelBn} (${CurrencyUtils.toBengaliDigits(doneEntries.size.toString())})"
+                                    HalKhataFilter.NOT_DONE -> "${f.labelBn} (${CurrencyUtils.toBengaliDigits(notDoneEntries.size.toString())})"
+                                    HalKhataFilter.ZERO_DEBT -> f.labelBn
+                                    HalKhataFilter.TEMPORARY -> f.labelBn
+                                }
                                 FilterChip(
                                     selected = selectedFilter == f,
                                     onClick = { selectedFilter = f },
-                                    label = { Text(f.labelBn) }
+                                    label = { Text(countLabel) }
                                 )
                             }
                         }
@@ -272,7 +457,7 @@ fun HalKhataScreen(
                     if (filteredEntries.isEmpty()) {
                         item {
                             EmptyLedgerState(
-                                title = if (allEntries.isEmpty()) "কোনো কাস্টমার নেই" else "কোনো কাস্টমার পাওয়া যায়নি",
+                                title = if (allEntries.isEmpty()) "কোনো কাস্টমার নেই" else "এই তালিকায় কোনো কাস্টমার নেই",
                                 subtitle = if (allEntries.isEmpty()) {
                                     "কাস্টমার তালিকা থেকে নতুন কাস্টমার যোগ করলে এখানে দেখাবে।"
                                 } else {
@@ -309,14 +494,38 @@ fun HalKhataScreen(
                                             )
                                             Surface(
                                                 shape = MaterialTheme.shapes.small,
-                                                color = if (entry.isTemporary) MaterialTheme.colorScheme.tertiaryContainer
-                                                else MaterialTheme.colorScheme.secondaryContainer
+                                                color = when {
+                                                    entry.didHalKhata -> MaterialTheme.colorScheme.primaryContainer
+                                                    entry.balancePaisa > 0L -> MaterialTheme.colorScheme.errorContainer
+                                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                                }
                                             ) {
                                                 Text(
-                                                    text = if (entry.isTemporary) "অস্থায়ী" else "স্থায়ী",
+                                                    text = when {
+                                                        entry.didHalKhata -> "হালখাতা করেছে ✓"
+                                                        entry.balancePaisa > 0L -> "হালখাতা করেনি"
+                                                        else -> "বকেয়া নেই"
+                                                    },
                                                     style = MaterialTheme.typography.labelSmall,
+                                                    color = when {
+                                                        entry.didHalKhata -> MaterialTheme.colorScheme.onPrimaryContainer
+                                                        entry.balancePaisa > 0L -> MaterialTheme.colorScheme.onErrorContainer
+                                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                 )
+                                            }
+                                            if (entry.isTemporary) {
+                                                Surface(
+                                                    shape = MaterialTheme.shapes.small,
+                                                    color = MaterialTheme.colorScheme.tertiaryContainer
+                                                ) {
+                                                    Text(
+                                                        text = "অস্থায়ী",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                         val subLine = listOfNotNull(
@@ -330,16 +539,36 @@ fun HalKhataScreen(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
-                                        Text(
-                                            text = if (entry.balancePaisa > 0L) {
-                                                "বাকি: ${CurrencyUtils.formatBdt(entry.balancePaisa, cur)}"
-                                            } else {
-                                                "বাকি: ${CurrencyUtils.formatBdt(0L, cur)} (পরিশোধিত)"
-                                            },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (entry.balancePaisa > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                        )
+                                        if (entry.didHalKhata) {
+                                            val dateInfo = entry.halKhataDateMillis?.let { " (${CurrencyUtils.formatShortDateBn(it)})" } ?: ""
+                                            Text(
+                                                text = "হালখাতা জমা: ${CurrencyUtils.formatBdt(entry.halKhataPaidPaisa, cur)}$dateInfo",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = if (entry.balancePaisa > 0L) {
+                                                    "অবশিষ্ট বাকি: ${CurrencyUtils.formatBdt(entry.balancePaisa, cur)}"
+                                                } else {
+                                                    "অবশিষ্ট বাকি: ${CurrencyUtils.formatBdt(0L, cur)} (পূর্ণ পরিশোধ)"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (entry.balancePaisa > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        } else {
+                                            Text(
+                                                text = if (entry.balancePaisa > 0L) {
+                                                    "বাকি: ${CurrencyUtils.formatBdt(entry.balancePaisa, cur)}"
+                                                } else {
+                                                    "বাকি: ${CurrencyUtils.formatBdt(0L, cur)} (পরিশোধিত)"
+                                                },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (entry.balancePaisa > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                                            )
+                                        }
                                     }
 
                                     if (entry.balancePaisa > 0L) {
@@ -571,7 +800,12 @@ fun HalKhataScreen(
                 Button(
                     onClick = {
                         val amt = parsedAmount ?: return@Button
-                        val cleanNote = notes.trim().ifEmpty { "হালখাতা জমা" }
+                        val trimmed = notes.trim()
+                        val cleanNote = when {
+                            trimmed.isEmpty() -> "হালখাতা জমা"
+                            trimmed.contains("হালখাতা") -> trimmed
+                            else -> "হালখাতা - $trimmed"
+                        }
                         when (target) {
                             is HalKhataListEntry.Permanent -> {
                                 onRecordCustomerPayment(target.customer.id, amt, cleanNote, requestToken) { saved ->

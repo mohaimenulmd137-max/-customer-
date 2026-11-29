@@ -35,6 +35,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
     val halKhataPeriodsFlow: Flow<List<HalKhataPeriodEntity>> = halKhataDao.observeAllPeriods()
     val activeHalKhataFlow: Flow<HalKhataPeriodEntity?> = halKhataDao.observeActivePeriod()
     val tempCustomersFlow: Flow<List<TemporaryCustomerEntity>> = tempDao.observeAll()
+    val tempMemosFlow: Flow<List<TemporaryMemoEntity>> = tempDao.observeAllMemos()
     val auditLogsFlow: Flow<List<AuditLogEntity>> = auditDao.observeAll()
     val backupMetadataFlow: Flow<List<BackupMetadataEntity>> = backupDao.observeAll()
 
@@ -783,6 +784,66 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
             OperationResult.Success(Unit, "বাকি লেনদেন বাতিল (রিভার্স) করা হয়েছে")
         } catch (e: Exception) {
             OperationResult.Error(e.message ?: "বাকি বাতিল ব্যর্থ হয়েছে")
+        }
+    }
+
+    suspend fun correctCredit(creditId: Long, newAmountPaisa: Long, reason: String): OperationResult<CreditTransactionEntity> {
+        val cleanReason = reason.trim()
+        if (cleanReason.isEmpty()) return OperationResult.Error("সংশোধনের কারণ উল্লেখ করুন")
+        if (newAmountPaisa <= 0L) return OperationResult.Error("নতুন পরিমাণ শূন্যের চেয়ে বেশি হতে হবে")
+
+        return try {
+            val updated = db.withTransaction {
+                val old = creditDao.getById(creditId)
+                    ?: throw IllegalStateException("বাকি লেনদেন পাওয়া যায়নি")
+                if (old.isReversed) throw IllegalStateException("বাতিল হওয়া বাকি সংশোধন করা যায় না")
+                if (old.sourceType != CreditSourceType.QUICK_CREDIT) {
+                    throw IllegalStateException("শুধুমাত্র দ্রুত বাকি লেনদেন সরাসরি সংশোধন করা যায়")
+                }
+
+                val customer = customerDao.getById(old.customerId)
+                    ?: throw IllegalStateException("কাস্টমার পাওয়া যায়নি")
+                val baseDebt = (customer.currentBalancePaisa - old.amountPaisa).coerceAtLeast(0L)
+
+                creditDao.update(old.copy(isReversed = true))
+
+                val nextCrNum = creditDao.getMaxId() + 1L
+                val newCode = "CRD-${nextCrNum.toString().padStart(5, '0')}"
+                val replacement = CreditTransactionEntity(
+                    transactionCode = newCode,
+                    requestToken = "CORR-CRD-$creditId-${UUID.randomUUID()}",
+                    customerId = old.customerId,
+                    amountPaisa = newAmountPaisa,
+                    previousBalancePaisa = baseDebt,
+                    newBalancePaisa = baseDebt + newAmountPaisa,
+                    description = old.description,
+                    notes = "${old.notes} [সংশোধিত: $cleanReason]".trim(),
+                    sourceType = old.sourceType,
+                    memoId = old.memoId,
+                    halKhataPeriodId = old.halKhataPeriodId,
+                    createdAt = old.createdAt
+                )
+                val newId = creditDao.insert(replacement)
+
+                recalculateCustomerLocked(old.customerId)
+
+                auditDao.insert(
+                    AuditLogEntity(
+                        transactionRef = "${old.transactionCode} -> $newCode",
+                        entityType = "CREDIT",
+                        entityId = creditId,
+                        actionType = "CORRECTION",
+                        previousValueJson = JSONObject().put("amountPaisa", old.amountPaisa).toString(),
+                        newValueJson = JSONObject().put("amountPaisa", newAmountPaisa).toString(),
+                        reason = cleanReason,
+                        relatedCustomerId = old.customerId
+                    )
+                )
+                replacement.copy(id = newId)
+            }
+            OperationResult.Success(updated, "বাকি সংশোধন সম্পন্ন হয়েছে")
+        } catch (e: Exception) {
+            OperationResult.Error(e.message ?: "বাকি সংশোধন ব্যর্থ হয়েছে")
         }
     }
 

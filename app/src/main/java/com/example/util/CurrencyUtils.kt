@@ -166,8 +166,24 @@ object CurrencyUtils {
         return cal.timeInMillis
     }
 
+    fun formatCompactNumberBn(paisa: Long): String {
+        val isNegative = paisa < 0L
+        val absPaisa = kotlin.math.abs(paisa)
+        val whole = absPaisa / 100L
+        val frac = absPaisa % 100L
+        val formattedWhole = formatSouthAsianGrouping(whole)
+        val raw = if (frac == 0L) formattedWhole else "$formattedWhole.${frac.toString().padStart(2, '0')}"
+        val signed = if (isNegative) "-$raw" else raw
+        return toBengaliDigits(signed)
+    }
+
     fun formatDateBn(timeMillis: Long): String {
         val sdf = SimpleDateFormat("dd/MM/yyyy", Locale.US)
+        return toBengaliDigits(sdf.format(Date(timeMillis)))
+    }
+
+    fun formatShortDateBn(timeMillis: Long): String {
+        val sdf = SimpleDateFormat("dd/MM/yy", Locale.US)
         return toBengaliDigits(sdf.format(Date(timeMillis)))
     }
 

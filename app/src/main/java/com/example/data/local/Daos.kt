@@ -310,6 +310,9 @@ interface TemporaryCustomerDao {
     @Query("SELECT * FROM temporary_memos WHERE tempCustomerId = :tempCustomerId ORDER BY createdAt DESC, id DESC")
     fun observeMemosByTempCustomer(tempCustomerId: Long): Flow<List<TemporaryMemoEntity>>
 
+    @Query("SELECT * FROM temporary_memos ORDER BY createdAt DESC, id DESC")
+    fun observeAllMemos(): Flow<List<TemporaryMemoEntity>>
+
     @Query("SELECT * FROM temporary_memos WHERE tempCustomerId = :tempCustomerId ORDER BY createdAt ASC, id ASC")
     suspend fun getMemosByTempCustomerOnce(tempCustomerId: Long): List<TemporaryMemoEntity>
 

@@ -84,6 +84,7 @@ private fun BakirKhataRootScaffold(viewModel: MainViewModel) {
     val halKhataPeriods by viewModel.halKhataPeriods.collectAsStateWithLifecycle()
     val activeHalKhata by viewModel.activeHalKhata.collectAsStateWithLifecycle()
     val tempCustomers by viewModel.tempCustomers.collectAsStateWithLifecycle()
+    val tempMemos by viewModel.tempMemos.collectAsStateWithLifecycle()
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
     val backupHistory by viewModel.backupHistory.collectAsStateWithLifecycle()
     val debtAgingRows by viewModel.debtAgingRows.collectAsStateWithLifecycle()
@@ -226,7 +227,11 @@ private fun BakirKhataRootScaffold(viewModel: MainViewModel) {
                         onReversePayment = { id, reason -> viewModel.reversePayment(id, reason) },
                         onCorrectPayment = { id, newAmt, reason -> viewModel.correctPayment(id, newAmt, reason) },
                         onReverseCredit = { id, reason -> viewModel.reverseCredit(id, reason) },
+                        onCorrectCredit = { id, newAmt, reason -> viewModel.correctCredit(id, newAmt, reason) },
                         onCancelMemo = { id, reason -> viewModel.cancelOrCorrectMemo(id, reason) },
+                        onCorrectMemo = { id, reason, newDisc, newPaid ->
+                            viewModel.cancelOrCorrectMemo(id, reason, newDisc, newPaid)
+                        },
                         onMessage = { viewModel.postMessage(it) }
                     )
                 }
@@ -386,6 +391,7 @@ private fun BakirKhataRootScaffold(viewModel: MainViewModel) {
                         customers = customers,
                         tempCustomers = tempCustomers,
                         payments = payments,
+                        tempMemos = tempMemos,
                         settings = settings,
                         isSubmitting = isSubmitting,
                         pdfGenerator = viewModel.pdfGenerator,

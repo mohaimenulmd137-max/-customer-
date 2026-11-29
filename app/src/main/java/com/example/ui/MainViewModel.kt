@@ -67,6 +67,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val tempCustomers: StateFlow<List<TemporaryCustomerEntity>> = repo.tempCustomersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val tempMemos: StateFlow<List<TemporaryMemoEntity>> = repo.tempMemosFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val auditLogs: StateFlow<List<AuditLogEntity>> = repo.auditLogsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -306,6 +309,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun reverseCredit(creditId: Long, reason: String) {
         viewModelScope.launch {
             when (val res = repo.reverseCredit(creditId, reason)) {
+                is OperationResult.Success -> postMessage(res.messageBn)
+                is OperationResult.Error -> postMessage(res.messageBn)
+            }
+        }
+    }
+
+    fun correctCredit(creditId: Long, newAmountPaisa: Long, reason: String) {
+        viewModelScope.launch {
+            when (val res = repo.correctCredit(creditId, newAmountPaisa, reason)) {
                 is OperationResult.Success -> postMessage(res.messageBn)
                 is OperationResult.Error -> postMessage(res.messageBn)
             }
