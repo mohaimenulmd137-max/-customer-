@@ -462,11 +462,23 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
         val grandTotalPaisa = subtotalPaisa - discountPaisa
         val paidPaisa: Long
         val outstandingPaisa: Long
+        var excessDebtPaymentPaisa = 0L
+        var effectiveSaleType = saleType
 
         when (saleType) {
             SaleType.CASH -> {
-                paidPaisa = grandTotalPaisa
-                outstandingPaisa = 0L
+                if (paidPaisaInput > grandTotalPaisa) {
+                    if (customerId == null) {
+                        return OperationResult.Error("আগের বকেয়া পরিশোধের জন্য কাস্টমার নির্বাচন করুন")
+                    }
+                    paidPaisa = grandTotalPaisa
+                    outstandingPaisa = 0L
+                    excessDebtPaymentPaisa = paidPaisaInput - grandTotalPaisa
+                    effectiveSaleType = SaleType.CASH
+                } else {
+                    paidPaisa = grandTotalPaisa
+                    outstandingPaisa = 0L
+                }
             }
             SaleType.CREDIT -> {
                 if (customerId == null) {
@@ -479,11 +491,22 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                 if (customerId == null) {
                     return OperationResult.Error("আংশিক জমার মেমোর জন্য কাস্টমার নির্বাচন করুন")
                 }
-                if (paidPaisaInput <= 0L || paidPaisaInput >= grandTotalPaisa) {
-                    return OperationResult.Error("আংশিক জমা অবশ্যই শূন্যের বেশি এবং মোট বিলের চেয়ে কম হতে হবে")
+                if (paidPaisaInput <= 0L) {
+                    return OperationResult.Error("আংশিক জমা অবশ্যই শূন্যের চেয়ে বেশি হতে হবে")
                 }
-                paidPaisa = paidPaisaInput
-                outstandingPaisa = grandTotalPaisa - paidPaisa
+                if (paidPaisaInput > grandTotalPaisa) {
+                    paidPaisa = grandTotalPaisa
+                    outstandingPaisa = 0L
+                    excessDebtPaymentPaisa = paidPaisaInput - grandTotalPaisa
+                    effectiveSaleType = SaleType.CASH
+                } else if (paidPaisaInput == grandTotalPaisa) {
+                    paidPaisa = grandTotalPaisa
+                    outstandingPaisa = 0L
+                    effectiveSaleType = SaleType.CASH
+                } else {
+                    paidPaisa = paidPaisaInput
+                    outstandingPaisa = grandTotalPaisa - paidPaisa
+                }
             }
             else -> return OperationResult.Error("অবৈধ বিক্রির ধরন")
         }
@@ -500,6 +523,13 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         ?: throw IllegalStateException("নির্বাচিত কাস্টমার খুঁজে পাওয়া যায়নি")
                 } else null
 
+                if (excessDebtPaymentPaisa > 0L) {
+                    val currentDebt = customer?.currentBalancePaisa ?: 0L
+                    if (excessDebtPaymentPaisa > currentDebt) {
+                        throw IllegalStateException("পূর্বের বকেয়া (${CurrencyUtils.formatBdt(currentDebt)}) + বিলের চেয়ে বেশি জমা নেওয়া যাবে না")
+                    }
+                }
+
                 val settings = settingsDao.getSettings() ?: AppSettingsEntity()
                 val prefix = settings.memoPrefix.ifBlank { "MEMO" }
                 val periodId = getActivePeriodIdLocked()
@@ -512,7 +542,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                     customerId = customer?.id,
                     customerNameSnapshot = customer?.name ?: walkInName.trim().ifEmpty { "নগদ ক্রেতা" },
                     customerAddressSnapshot = customer?.address ?: walkInAddress.trim(),
-                    saleType = saleType,
+                    saleType = effectiveSaleType,
                     subtotalPaisa = subtotalPaisa,
                     discountPaisa = discountPaisa,
                     grandTotalPaisa = grandTotalPaisa,
@@ -537,7 +567,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                 }
                 memoDao.insertItems(itemEntities)
 
-                // Record cash inflow ONLY for actually received cash (paidPaisa)
+                // Record cash inflow for the bill's cash sale portion
                 if (paidPaisa > 0L) {
                     val cbxNum = cashboxDao.getMaxId() + 1L
                     cashboxDao.insert(
@@ -557,7 +587,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                     )
                 }
 
-                // If customer selected and partial/credit sale, record credit & payment accurately
+                // If customer selected, record credit (Condition 2) OR excess prior-debt payment (Condition 3)
                 if (customer != null) {
                     val prevBal = customer.currentBalancePaisa
                     if (outstandingPaisa > 0L) {
@@ -579,8 +609,43 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                             )
                         )
                     }
+                    if (excessDebtPaymentPaisa > 0L) {
+                        val payNum = paymentDao.getMaxId() + 1L
+                        val receiptNo = "PAY-${payNum.toString().padStart(5, '0')}"
+                        val payEntity = PaymentEntity(
+                            receiptNumber = receiptNo,
+                            requestToken = "PAY-MEMO-$requestToken",
+                            customerId = customer.id,
+                            amountPaisa = excessDebtPaymentPaisa,
+                            previousBalancePaisa = prevBal,
+                            newBalancePaisa = (prevBal - excessDebtPaymentPaisa).coerceAtLeast(0L),
+                            memoId = memoId,
+                            notes = notes.trim().ifEmpty { "মেমোর সাথে বকেয়া পরিশোধ" },
+                            halKhataPeriodId = periodId,
+                            createdAt = timestamp
+                        )
+                        val paymentId = paymentDao.insert(payEntity)
+
+                        val cbxPayNum = cashboxDao.getMaxId() + 1L
+                        cashboxDao.insert(
+                            CashboxTransactionEntity(
+                                transactionCode = "CBX-${cbxPayNum.toString().padStart(5, '0')}",
+                                requestToken = "CBX-MEMO-PAY-$requestToken",
+                                type = CashboxType.CUSTOMER_PAYMENT,
+                                direction = CashboxDirection.IN,
+                                amountPaisa = excessDebtPaymentPaisa,
+                                sourceType = "PAYMENT",
+                                sourceId = paymentId,
+                                description = "বকেয়া আদায় (মেমো): ${customer.name}",
+                                notes = notes.trim(),
+                                halKhataPeriodId = periodId,
+                                createdAt = timestamp
+                            )
+                        )
+                    }
                     recalculateCustomerLocked(
                         customerId = customer.id,
+                        lastPaymentAt = if (excessDebtPaymentPaisa > 0L) timestamp else null,
                         lastTxAt = timestamp
                     )
                 }
@@ -593,10 +658,11 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         actionType = "CREATE",
                         previousValueJson = "",
                         newValueJson = JSONObject().apply {
-                            put("saleType", saleType)
+                            put("saleType", effectiveSaleType)
                             put("grandTotalPaisa", grandTotalPaisa)
                             put("paidPaisa", paidPaisa)
                             put("outstandingPaisa", outstandingPaisa)
+                            put("excessDebtPaymentPaisa", excessDebtPaymentPaisa)
                         }.toString(),
                         reason = "নতুন বিক্রয় মেমো তৈরি",
                         relatedCustomerId = customer?.id,
@@ -876,6 +942,16 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         .filter { it.memoId == memoId && !it.isReversed }
                         .forEach { creditDao.update(it.copy(isReversed = true)) }
 
+                    // Mark any excess debt payment linked to this memo reversed
+                    paymentDao.getAllOnce()
+                        .filter { it.memoId == memoId && !it.isReversed }
+                        .forEach { p ->
+                            paymentDao.update(p.copy(isReversed = true))
+                            cashboxDao.findActiveBySource("PAYMENT", p.id)?.let { payCbx ->
+                                cashboxDao.update(payCbx.copy(isReversed = true))
+                            }
+                        }
+
                     memo.customerId?.let { recalculateCustomerLocked(it) }
 
                     auditDao.insert(
@@ -897,21 +973,45 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         throw IllegalStateException("অবৈধ ছাড়ের পরিমাণ")
                     }
                     val newGrand = memo.subtotalPaisa - newDiscount
-                    val newPaid = when (memo.saleType) {
-                        SaleType.CASH -> newGrand
-                        SaleType.CREDIT -> 0L
-                        else -> (replacementPaidPaisa ?: memo.paidPaisa).coerceIn(0L, newGrand)
+
+                    val existingCredits = creditDao.getAllOnce().filter { it.memoId == memoId && !it.isReversed }
+                    val existingLinkedPayments = paymentDao.getAllOnce().filter { it.memoId == memoId && !it.isReversed }
+                    val previousExcessPaid = existingLinkedPayments.sumOf { it.amountPaisa }
+
+                    val requestedTotalPaid = replacementPaidPaisa ?: (memo.paidPaisa + previousExcessPaid)
+                    if (requestedTotalPaid < 0L) {
+                        throw IllegalStateException("জমা শূন্যের কম হতে পারে না")
                     }
-                    val newOutstanding = newGrand - newPaid
-                    if (newOutstanding > 0L && memo.customerId == null) {
-                        throw IllegalStateException("বকেয়া রাখার জন্য কাস্টমার আবশ্যক")
+
+                    val newPaidOnBill = requestedTotalPaid.coerceAtMost(newGrand)
+                    val newOutstanding = newGrand - newPaidOnBill
+                    val newExcessPaid = (requestedTotalPaid - newGrand).coerceAtLeast(0L)
+                    val newSaleType = when {
+                        newPaidOnBill == 0L -> SaleType.CREDIT
+                        newOutstanding > 0L -> SaleType.PARTIAL
+                        else -> SaleType.CASH
+                    }
+
+                    if ((newOutstanding > 0L || newExcessPaid > 0L) && memo.customerId == null) {
+                        throw IllegalStateException("বকেয়া বা অতিরিক্ত জমার জন্য কাস্টমার আবশ্যক")
+                    }
+
+                    // Validate excess payment against customer's balance excluding this memo's previous effects
+                    if (newExcessPaid > 0L && memo.customerId != null) {
+                        val custBefore = customerDao.getById(memo.customerId)!!
+                        val oldCreditAmt = existingCredits.sumOf { it.amountPaisa }
+                        val maxPriorDebt = (custBefore.currentBalancePaisa - oldCreditAmt + previousExcessPaid).coerceAtLeast(0L)
+                        if (newExcessPaid > maxPriorDebt) {
+                            throw IllegalStateException("অতিরিক্ত জমা পূর্বের বকেয়ার (${CurrencyUtils.formatBdt(maxPriorDebt)}) চেয়ে বেশি হতে পারে না")
+                        }
                     }
 
                     memoDao.updateMemo(
                         memo.copy(
+                            saleType = newSaleType,
                             discountPaisa = newDiscount,
                             grandTotalPaisa = newGrand,
-                            paidPaisa = newPaid,
+                            paidPaisa = newPaidOnBill,
                             outstandingPaisa = newOutstanding,
                             notes = "${memo.notes} [সংশোধিত: $cleanReason]".trim(),
                             updatedAt = System.currentTimeMillis()
@@ -922,7 +1022,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                     if (existingCbx != null) {
                         cashboxDao.update(existingCbx.copy(isReversed = true))
                     }
-                    if (newPaid > 0L) {
+                    if (newPaidOnBill > 0L) {
                         val cbxNum = cashboxDao.getMaxId() + 1L
                         cashboxDao.insert(
                             CashboxTransactionEntity(
@@ -930,7 +1030,7 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                                 requestToken = "CBX-MEMO-CORR-$memoId-${UUID.randomUUID()}",
                                 type = CashboxType.CASH_SALE,
                                 direction = CashboxDirection.IN,
-                                amountPaisa = newPaid,
+                                amountPaisa = newPaidOnBill,
                                 sourceType = "MEMO",
                                 sourceId = memoId,
                                 description = "সংশোধিত বিক্রয় হিসাব",
@@ -941,7 +1041,6 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         )
                     }
 
-                    val existingCredits = creditDao.getAllOnce().filter { it.memoId == memoId && !it.isReversed }
                     existingCredits.forEach { creditDao.update(it.copy(isReversed = true)) }
                     if (newOutstanding > 0L && memo.customerId != null) {
                         val crNum = creditDao.getMaxId() + 1L
@@ -964,6 +1063,48 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                         )
                     }
 
+                    existingLinkedPayments.forEach { p ->
+                        paymentDao.update(p.copy(isReversed = true))
+                        cashboxDao.findActiveBySource("PAYMENT", p.id)?.let { payCbx ->
+                            cashboxDao.update(payCbx.copy(isReversed = true))
+                        }
+                    }
+                    if (newExcessPaid > 0L && memo.customerId != null) {
+                        val payNum = paymentDao.getMaxId() + 1L
+                        val receiptNo = "PAY-${payNum.toString().padStart(5, '0')}"
+                        val cust = customerDao.getById(memo.customerId)!!
+                        val payId = paymentDao.insert(
+                            PaymentEntity(
+                                receiptNumber = receiptNo,
+                                requestToken = "PAY-MEMO-CORR-$memoId-${UUID.randomUUID()}",
+                                customerId = memo.customerId,
+                                amountPaisa = newExcessPaid,
+                                previousBalancePaisa = cust.currentBalancePaisa,
+                                newBalancePaisa = (cust.currentBalancePaisa - newExcessPaid).coerceAtLeast(0L),
+                                memoId = memoId,
+                                notes = "সংশোধিত মেমো বকেয়া জমা ($cleanReason)",
+                                halKhataPeriodId = memo.halKhataPeriodId,
+                                createdAt = memo.createdAt
+                            )
+                        )
+                        val cbxNum = cashboxDao.getMaxId() + 1L
+                        cashboxDao.insert(
+                            CashboxTransactionEntity(
+                                transactionCode = "CBX-${cbxNum.toString().padStart(5, '0')}",
+                                requestToken = "CBX-PAY-MEMO-CORR-$payId",
+                                type = CashboxType.CUSTOMER_PAYMENT,
+                                direction = CashboxDirection.IN,
+                                amountPaisa = newExcessPaid,
+                                sourceType = "PAYMENT",
+                                sourceId = payId,
+                                description = "মেমোর সাথে পূর্বের বকেয়া জমা (সংশোধিত): ${cust.name}",
+                                notes = cleanReason,
+                                halKhataPeriodId = memo.halKhataPeriodId,
+                                createdAt = memo.createdAt
+                            )
+                        )
+                    }
+
                     memo.customerId?.let { recalculateCustomerLocked(it) }
 
                     auditDao.insert(
@@ -974,12 +1115,12 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
                             actionType = "CORRECTION",
                             previousValueJson = JSONObject()
                                 .put("grandTotalPaisa", memo.grandTotalPaisa)
-                                .put("paidPaisa", memo.paidPaisa)
+                                .put("paidPaisa", memo.paidPaisa + previousExcessPaid)
                                 .put("outstandingPaisa", memo.outstandingPaisa)
                                 .toString(),
                             newValueJson = JSONObject()
                                 .put("grandTotalPaisa", newGrand)
-                                .put("paidPaisa", newPaid)
+                                .put("paidPaisa", newPaidOnBill + newExcessPaid)
                                 .put("outstandingPaisa", newOutstanding)
                                 .toString(),
                             reason = cleanReason,
@@ -2072,11 +2213,24 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
         credits: List<CreditTransactionEntity>,
         payments: List<PaymentEntity>
     ): List<CustomerLedgerEntry> {
+        val memoIds = memos.map { it.memo.id }.toSet()
+        val linkedPaymentsByMemoId = payments
+            .filter { it.memoId != null && it.memoId in memoIds }
+            .groupBy { it.memoId!! }
+
+        // Condition 1: Skip pure cash memos (net due == 0 and no excess debt payment linked)
+        val ledgerMemos = memos.filter { mwi ->
+            val m = mwi.memo
+            val linkedPay = linkedPaymentsByMemoId[m.id]?.firstOrNull()
+            m.outstandingPaisa > 0L || linkedPay != null
+        }
+
         val raw = mutableListOf<Any>()
-        raw.addAll(memos)
+        raw.addAll(ledgerMemos)
         // Quick credits and opening carryovers are shown directly; memo-linked credits are represented by the memo itself
         raw.addAll(credits.filter { it.sourceType != CreditSourceType.MEMO })
-        raw.addAll(payments)
+        // Skip payments linked to memos in this list (represented cleanly in a single Condition 3 MemoEntry row)
+        raw.addAll(payments.filter { it.memoId == null || it.memoId !in memoIds })
 
         fun ts(item: Any): Long = when (item) {
             is MemoWithItems -> item.memo.createdAt
@@ -2099,15 +2253,28 @@ class AccountingRepository(private val db: BakirKhataDatabase) {
         for (item in sortedAsc) {
             when (item) {
                 is MemoWithItems -> {
-                    if (!item.memo.isCancelled) {
-                        running += item.memo.outstandingPaisa
+                    val m = item.memo
+                    val linkedPay = linkedPaymentsByMemoId[m.id]
+                        ?.let { list -> list.firstOrNull { !it.isReversed } ?: list.firstOrNull() }
+                    val excessPaisa = linkedPay?.amountPaisa ?: 0L
+                    val payReversed = linkedPay?.isReversed ?: false
+
+                    if (!m.isCancelled) {
+                        if (m.outstandingPaisa > 0L) {
+                            running += m.outstandingPaisa
+                        } else if (excessPaisa > 0L && !payReversed) {
+                            running = (running - excessPaisa).coerceAtLeast(0L)
+                        }
                     }
                     entries.add(
                         CustomerLedgerEntry.MemoEntry(
                             memoWithItems = item,
-                            timestamp = item.memo.createdAt,
-                            referenceCode = item.memo.memoNumber,
-                            runningBalancePaisa = running
+                            timestamp = m.createdAt,
+                            referenceCode = m.memoNumber,
+                            runningBalancePaisa = running,
+                            excessPaidPaisa = excessPaisa,
+                            linkedPaymentId = linkedPay?.id,
+                            linkedPaymentReversed = payReversed
                         )
                     )
                 }

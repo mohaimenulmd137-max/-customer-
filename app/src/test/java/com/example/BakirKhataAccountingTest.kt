@@ -559,4 +559,91 @@ class BakirKhataAccountingTest {
         assertNull(restoredWalkInMemo.customerId)
         assertEquals(bdt(300), restoredWalkInMemo.grandTotalPaisa)
     }
+
+    @Test
+    fun testMemoThreeLedgerConditionsAndCancellation() = runBlocking {
+        // Customer starts with 500 BDT opening debt
+        val cust = (repo.createCustomer("রহমান", "নরসিংদী", openingBalancePaisa = bdt(500)) as OperationResult.Success).data
+        assertEquals(1, repo.observeCustomerLedger(cust.id).first().size)
+
+        // Condition 1: Full Cash Memo (Bill 20, Paid 20) -> 0 ledger rows added, Cashbox +20, debt stays 500
+        val cond1Item = MemoLineDraft("1", "বিস্কুট", "1", "প্যাকেট", "20", 1000L, bdt(20), bdt(20))
+        val res1 = repo.createSalesMemo(
+            saleType = SaleType.CASH,
+            customerId = cust.id,
+            items = listOf(cond1Item),
+            discountPaisa = 0L,
+            paidPaisaInput = bdt(20),
+            requestToken = "cond1-memo"
+        )
+        assertTrue(res1 is OperationResult.Success)
+        assertEquals(bdt(500), db.customerDao().getById(cust.id)!!.currentBalancePaisa)
+        // Still only the opening balance entry in the customer's ledger (Condition 1 adds NO row)
+        assertEquals(1, repo.observeCustomerLedger(cust.id).first().size)
+
+        // Condition 2: Partial Due Memo (Bill 400, Paid 200) -> 1 single MemoEntry (+200 due), debt becomes 700
+        val cond2Item = MemoLineDraft("2", "চাল", "4", "কেজি", "100", 4000L, bdt(100), bdt(400))
+        val res2 = repo.createSalesMemo(
+            saleType = SaleType.PARTIAL,
+            customerId = cust.id,
+            items = listOf(cond2Item),
+            discountPaisa = 0L,
+            paidPaisaInput = bdt(200),
+            requestToken = "cond2-memo"
+        )
+        assertTrue(res2 is OperationResult.Success)
+        assertEquals(bdt(700), db.customerDao().getById(cust.id)!!.currentBalancePaisa)
+        val ledgerAfterCond2 = repo.observeCustomerLedger(cust.id).first()
+        assertEquals(2, ledgerAfterCond2.size)
+        val cond2Entry = ledgerAfterCond2.first() as com.example.domain.CustomerLedgerEntry.MemoEntry
+        assertEquals(bdt(400), cond2Entry.memoWithItems.memo.grandTotalPaisa)
+        assertEquals(bdt(200), cond2Entry.memoWithItems.memo.paidPaisa)
+        assertEquals(bdt(200), cond2Entry.memoWithItems.memo.outstandingPaisa)
+        assertEquals(0L, cond2Entry.excessPaidPaisa)
+        assertEquals(bdt(700), cond2Entry.runningBalancePaisa)
+
+        // Condition 3: Excess Payment Reducing Prior Debt (Bill 400, Paid 500) -> 1 single MemoEntry (-100 joma), debt becomes 600
+        val cond3Item = MemoLineDraft("3", "তেল", "2", "লিটার", "200", 2000L, bdt(200), bdt(400))
+        val res3 = repo.createSalesMemo(
+            saleType = SaleType.CASH,
+            customerId = cust.id,
+            items = listOf(cond3Item),
+            discountPaisa = 0L,
+            paidPaisaInput = bdt(500),
+            requestToken = "cond3-memo"
+        )
+        assertTrue(res3 is OperationResult.Success)
+        val memo3 = (res3 as OperationResult.Success).data.memo
+        assertEquals(bdt(600), db.customerDao().getById(cust.id)!!.currentBalancePaisa)
+
+        val ledgerAfterCond3 = repo.observeCustomerLedger(cust.id).first()
+        // Merged into ONE MemoEntry row (no duplicate separate PaymentEntry row)
+        assertEquals(3, ledgerAfterCond3.size)
+        val cond3Entry = ledgerAfterCond3.first() as com.example.domain.CustomerLedgerEntry.MemoEntry
+        assertEquals(bdt(400), cond3Entry.memoWithItems.memo.grandTotalPaisa)
+        assertEquals(bdt(400), cond3Entry.memoWithItems.memo.paidPaisa)
+        assertEquals(0L, cond3Entry.memoWithItems.memo.outstandingPaisa)
+        assertEquals(bdt(100), cond3Entry.excessPaidPaisa)
+        assertEquals(bdt(600), cond3Entry.runningBalancePaisa)
+
+        // Total cashbox = 20 (cond1) + 200 (cond2) + 500 (cond3: 400 sale + 100 debt payment) = 720 BDT
+        val cashAfterAll = repo.computeCashboxSummary(db.cashboxDao().getAllOnce(), AppSettingsEntity())
+        assertEquals(bdt(720), cashAfterAll.expectedBalancePaisa)
+
+        // Cancel Condition 3 memo -> restores customer debt to 700 and reverses both 400 sale + 100 payment cashbox inflows -> 220 BDT
+        val cancelRes = repo.cancelOrCorrectMemo(memo3.id, "ভুল মেমো বাতিল")
+        assertTrue(cancelRes is OperationResult.Success)
+        assertEquals(bdt(700), db.customerDao().getById(cust.id)!!.currentBalancePaisa)
+        val cashAfterCancel = repo.computeCashboxSummary(db.cashboxDao().getAllOnce(), AppSettingsEntity())
+        assertEquals(bdt(220), cashAfterCancel.expectedBalancePaisa)
+
+        // PDF generation handles all entries cleanly
+        val settings = db.appSettingsDao().getSettings()!!
+        val pdf = pdfGenerator.generateCustomerLedgerPdf(
+            db.customerDao().getById(cust.id)!!,
+            repo.observeCustomerLedger(cust.id).first(),
+            settings
+        )
+        assertTrue(pdf.exists() && pdf.length() > 100)
+    }
 }

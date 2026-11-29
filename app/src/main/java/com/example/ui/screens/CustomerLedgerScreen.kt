@@ -111,41 +111,38 @@ fun CustomerLedgerScreen(
                 is CustomerLedgerEntry.MemoEntry -> {
                     val m = entry.memoWithItems.memo
                     val cancelledTag = if (m.isCancelled) " [বাতিল]" else ""
-                    if (m.outstandingPaisa > 0L && m.paidPaisa > 0L) {
-                        val balAfterBill = entry.runningBalancePaisa + if (m.isCancelled) 0L else m.paidPaisa
-                        result.add(
-                            LedgerTableRow(
-                                idKey = "memo_bill_${m.id}_${entry.timestamp}",
-                                entry = entry,
-                                shortDate = shortDate,
-                                description = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelledTag",
-                                bakiText = "+${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)}",
-                                jomaText = "",
-                                balanceText = CurrencyUtils.formatCompactNumberBn(balAfterBill),
-                                isCancelledOrReversed = m.isCancelled,
-                                isCarryover = false
-                            )
-                        )
-                        result.add(
-                            LedgerTableRow(
-                                idKey = "memo_paid_${m.id}_${entry.timestamp}",
-                                entry = entry,
-                                shortDate = shortDate,
-                                description = "নগদ জমা (মেমো)$cancelledTag",
-                                bakiText = "",
-                                jomaText = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
-                                balanceText = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa),
-                                isCancelledOrReversed = m.isCancelled,
-                                isCarryover = false
-                            )
-                        )
-                    } else if (m.outstandingPaisa > 0L) {
+                    val noteSuffix = if (m.notes.isNotBlank()) " • ${m.notes}" else ""
+                    if (entry.excessPaidPaisa > 0L) {
+                        // Condition 3: Customer paid more than memo bill to reduce prior debt -> single green Joma row
+                        val totalPaid = m.grandTotalPaisa + entry.excessPaidPaisa
+                        val desc = "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)} / জমা ${CurrencyUtils.formatCompactNumberBn(totalPaid)})$noteSuffix$cancelledTag"
                         result.add(
                             LedgerTableRow(
                                 idKey = "memo_${m.id}_${entry.timestamp}",
                                 entry = entry,
                                 shortDate = shortDate,
-                                description = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelledTag",
+                                description = desc,
+                                bakiText = "",
+                                jomaText = "-${CurrencyUtils.formatCompactNumberBn(entry.excessPaidPaisa)}",
+                                balanceText = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa),
+                                isCancelledOrReversed = m.isCancelled || entry.linkedPaymentReversed,
+                                isCarryover = false
+                            )
+                        )
+                    } else if (m.outstandingPaisa > 0L) {
+                        // Condition 2: Partial/Credit memo -> single red Baki row
+                        val desc = if (m.paidPaisa > 0L) {
+                            "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)} / জমা ${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)})$noteSuffix$cancelledTag"
+                        } else {
+                            val base = if (m.notes.isNotBlank()) "মেমো (${m.notes})" else "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)})"
+                            "$base$cancelledTag"
+                        }
+                        result.add(
+                            LedgerTableRow(
+                                idKey = "memo_${m.id}_${entry.timestamp}",
+                                entry = entry,
+                                shortDate = shortDate,
+                                description = desc,
                                 bakiText = "+${CurrencyUtils.formatCompactNumberBn(m.outstandingPaisa)}",
                                 jomaText = "",
                                 balanceText = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa),
@@ -153,21 +150,8 @@ fun CustomerLedgerScreen(
                                 isCarryover = false
                             )
                         )
-                    } else {
-                        result.add(
-                            LedgerTableRow(
-                                idKey = "memo_${m.id}_${entry.timestamp}",
-                                entry = entry,
-                                shortDate = shortDate,
-                                description = "${m.notes.ifBlank { "নগদ ক্রয়" }}$cancelledTag",
-                                bakiText = "",
-                                jomaText = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
-                                balanceText = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa),
-                                isCancelledOrReversed = m.isCancelled,
-                                isCarryover = false
-                            )
-                        )
                     }
+                    // Condition 1: If net due == 0 and no excess payment, NO row is added to the customer's ledger
                 }
                 is CustomerLedgerEntry.QuickCreditEntry -> {
                     val c = entry.credit
@@ -713,7 +697,7 @@ private fun LedgerCorrectionDialog(
         else when (entry) {
             is CustomerLedgerEntry.PaymentEntry -> CurrencyUtils.formatPaisaToPlainInput(entry.payment.amountPaisa)
             is CustomerLedgerEntry.QuickCreditEntry -> CurrencyUtils.formatPaisaToPlainInput(entry.credit.amountPaisa)
-            is CustomerLedgerEntry.MemoEntry -> CurrencyUtils.formatPaisaToPlainInput(entry.memoWithItems.memo.paidPaisa)
+            is CustomerLedgerEntry.MemoEntry -> CurrencyUtils.formatPaisaToPlainInput(entry.memoWithItems.memo.paidPaisa + entry.excessPaidPaisa)
         }
     }
     var reason by remember { mutableStateOf("") }

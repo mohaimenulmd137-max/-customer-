@@ -450,43 +450,31 @@ class PdfGenerator(private val context: Context) {
                 is CustomerLedgerEntry.MemoEntry -> {
                     val m = entry.memoWithItems.memo
                     val cancelled = if (m.isCancelled) " [বাতিল]" else ""
-                    if (m.outstandingPaisa > 0L && m.paidPaisa > 0L) {
-                        val balAfterBill = entry.runningBalancePaisa + if (m.isCancelled) 0L else m.paidPaisa
+                    val noteSuffix = if (m.notes.isNotBlank()) " • ${m.notes}" else ""
+                    if (entry.excessPaidPaisa > 0L) {
+                        val totalPaid = m.grandTotalPaisa + entry.excessPaidPaisa
                         rows.add(
                             PdfLedgerRow(
                                 date = shortDate,
-                                desc = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelled",
-                                baki = "+${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)}",
-                                joma = "",
-                                bal = CurrencyUtils.formatCompactNumberBn(balAfterBill)
-                            )
-                        )
-                        rows.add(
-                            PdfLedgerRow(
-                                date = shortDate,
-                                desc = "নগদ জমা (মেমো)$cancelled",
+                                desc = "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)} / জমা ${CurrencyUtils.formatCompactNumberBn(totalPaid)})$noteSuffix$cancelled",
                                 baki = "",
-                                joma = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
+                                joma = "-${CurrencyUtils.formatCompactNumberBn(entry.excessPaidPaisa)}",
                                 bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
                             )
                         )
                     } else if (m.outstandingPaisa > 0L) {
+                        val desc = if (m.paidPaisa > 0L) {
+                            "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)} / জমা ${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)})$noteSuffix$cancelled"
+                        } else {
+                            val base = if (m.notes.isNotBlank()) "মেমো (${m.notes})" else "মেমো (বিল ${CurrencyUtils.formatCompactNumberBn(m.grandTotalPaisa)})"
+                            "$base$cancelled"
+                        }
                         rows.add(
                             PdfLedgerRow(
                                 date = shortDate,
-                                desc = "${m.notes.ifBlank { "মাল ক্রয়" }}$cancelled",
+                                desc = desc,
                                 baki = "+${CurrencyUtils.formatCompactNumberBn(m.outstandingPaisa)}",
                                 joma = "",
-                                bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
-                            )
-                        )
-                    } else {
-                        rows.add(
-                            PdfLedgerRow(
-                                date = shortDate,
-                                desc = "${m.notes.ifBlank { "নগদ ক্রয়" }}$cancelled",
-                                baki = "",
-                                joma = "-${CurrencyUtils.formatCompactNumberBn(m.paidPaisa)}",
                                 bal = CurrencyUtils.formatCompactNumberBn(entry.runningBalancePaisa)
                             )
                         )

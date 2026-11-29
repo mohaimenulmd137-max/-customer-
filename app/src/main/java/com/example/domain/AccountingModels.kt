@@ -97,7 +97,10 @@ sealed class CustomerLedgerEntry {
         val memoWithItems: MemoWithItems,
         override val timestamp: Long,
         override val referenceCode: String,
-        override val runningBalancePaisa: Long
+        override val runningBalancePaisa: Long,
+        val excessPaidPaisa: Long = 0L,
+        val linkedPaymentId: Long? = null,
+        val linkedPaymentReversed: Boolean = false
     ) : CustomerLedgerEntry()
 
     data class QuickCreditEntry(

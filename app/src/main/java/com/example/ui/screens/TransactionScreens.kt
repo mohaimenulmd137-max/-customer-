@@ -517,6 +517,7 @@ fun SalesMemoScreen(
     var showQuickCreate by remember { mutableStateOf(false) }
     var showUnitDropdown by remember { mutableStateOf(false) }
     var createdMemo by remember { mutableStateOf<MemoWithItems?>(null) }
+    var createdMemoTotalPaidPaisa by remember { mutableStateOf(0L) }
     var previewPdfFile by remember { mutableStateOf<File?>(null) }
 
     val directAmountPaisa = remember(directBillAmountText) { CurrencyUtils.parseBdtToPaisa(directBillAmountText) ?: 0L }
@@ -527,12 +528,17 @@ fun SalesMemoScreen(
     val grandTotalPaisa = (subtotalPaisa - discountPaisa).coerceAtLeast(0L)
     val parsedPaidPaisa = remember(paidText) { CurrencyUtils.parseBdtToPaisa(paidText) }
     val paidInputPaisa = parsedPaidPaisa ?: 0L
-    val isOverPaid = grandTotalPaisa > 0L && paidInputPaisa > grandTotalPaisa
-    val previewPaid = paidInputPaisa.coerceIn(0L, grandTotalPaisa)
-    val previewOutstanding = (grandTotalPaisa - previewPaid).coerceAtLeast(0L)
+    val priorBalancePaisa = selectedCustomer?.currentBalancePaisa ?: 0L
+    val maxAllowedPayPaisa = grandTotalPaisa + priorBalancePaisa
+    val isOverPaidNoCustomer = grandTotalPaisa > 0L && paidInputPaisa > grandTotalPaisa && selectedCustomer == null
+    val isOverPaidBeyondDebt = grandTotalPaisa > 0L && selectedCustomer != null && paidInputPaisa > maxAllowedPayPaisa
+    val isInvalidOverPay = isOverPaidNoCustomer || isOverPaidBeyondDebt
+    val netChangePaisa = grandTotalPaisa - paidInputPaisa // > 0 adds due, == 0 full cash, < 0 reduces prior debt
+    val previewOutstanding = netChangePaisa.coerceAtLeast(0L)
+    val previewExcessDebtReduction = (-netChangePaisa).coerceAtLeast(0L)
     val derivedSaleType = when {
-        previewOutstanding == 0L -> SaleType.CASH
-        previewPaid == 0L -> SaleType.CREDIT
+        netChangePaisa <= 0L -> SaleType.CASH
+        paidInputPaisa == 0L -> SaleType.CREDIT
         else -> SaleType.PARTIAL
     }
     val needsCustomerForDebt = previewOutstanding > 0L && selectedCustomer == null
@@ -863,10 +869,10 @@ fun SalesMemoScreen(
                                 value = paidText,
                                 onValueChange = { paidText = it },
                                 label = { Text("জমা দিল কত? ($cur)") },
-                                placeholder = { Text("নগদ জমার পরিমাণ লিখুন (না দিলে ০ = বাকি)") },
+                                placeholder = { Text("নগদ জমার পরিমাণ (০ = সম্পূর্ণ বাকি)") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 singleLine = true,
-                                isError = isOverPaid,
+                                isError = isInvalidOverPay,
                                 modifier = Modifier.fillMaxWidth().testTag("memo_paid_input")
                             )
 
@@ -882,7 +888,7 @@ fun SalesMemoScreen(
                                 ) {
                                     Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("পূর্ণ টাকা জমা")
+                                    Text("পূর্ণ নগদ")
                                 }
                                 OutlinedButton(
                                     onClick = { paidText = "0" },
@@ -890,13 +896,31 @@ fun SalesMemoScreen(
                                 ) {
                                     Icon(Icons.Default.AddCard, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("০ (সম্পূর্ণ বাকি)")
+                                    Text("০ (বাকি)")
+                                }
+                            }
+                            if (selectedCustomer != null && priorBalancePaisa > 0L) {
+                                OutlinedButton(
+                                    onClick = {
+                                        paidText = CurrencyUtils.formatPaisaToPlainInput(maxAllowedPayPaisa)
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("আগের বাকি সহ পরিশোধ (${CurrencyUtils.formatBdt(maxAllowedPayPaisa, cur)})")
                                 }
                             }
 
-                            if (isOverPaid) {
+                            if (isOverPaidNoCustomer) {
                                 Text(
-                                    text = "জমার পরিমাণ মোট বিলের (${CurrencyUtils.formatBdt(grandTotalPaisa, cur)}) চেয়ে বেশি হতে পারে না।",
+                                    text = "বিলের চেয়ে বেশি জমা নিয়ে আগের বকেয়া কমাতে আগে কাস্টমার বাছাই করুন।",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            } else if (isOverPaidBeyondDebt) {
+                                Text(
+                                    text = "মোট বিল (${CurrencyUtils.formatBdt(grandTotalPaisa, cur)}) + আগের বাকি (${CurrencyUtils.formatBdt(priorBalancePaisa, cur)}) = সর্বোচ্চ ${CurrencyUtils.formatBdt(maxAllowedPayPaisa, cur)} পর্যন্ত জমা নেওয়া যাবে।",
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -915,26 +939,35 @@ fun SalesMemoScreen(
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text("নগদ জমা (ক্যাশবক্সে যাবে):", color = MaterialTheme.colorScheme.primary)
                                 Text(
-                                    CurrencyUtils.formatBdt(previewPaid, cur),
+                                    CurrencyUtils.formatBdt(paidInputPaisa.coerceAtMost(maxAllowedPayPaisa), cur),
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(
-                                    text = if (previewOutstanding == 0L) "বাকি থাকছে:" else "বাকির খাতায় যুক্ত হবে:",
-                                    color = if (previewOutstanding == 0L) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                )
-                                Text(
-                                    CurrencyUtils.formatBdt(previewOutstanding, cur),
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (previewOutstanding == 0L) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                                )
+                            when {
+                                netChangePaisa == 0L -> {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("নিট বাকি:", color = MaterialTheme.colorScheme.primary)
+                                        Text("৳ ০ (পূর্ণ নগদ)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                netChangePaisa > 0L -> {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("বাকি খাতায় যুক্ত হবে:", color = MaterialTheme.colorScheme.error)
+                                        Text("+${CurrencyUtils.formatBdt(previewOutstanding, cur)}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                else -> {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("আগের বকেয়া থেকে কমবে:", color = MaterialTheme.colorScheme.primary)
+                                        Text("-${CurrencyUtils.formatBdt(previewExcessDebtReduction, cur)}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
                             }
 
                             Surface(
                                 shape = MaterialTheme.shapes.small,
-                                color = if (previewOutstanding == 0L) {
+                                color = if (netChangePaisa <= 0L) {
                                     MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                                 } else {
                                     MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
@@ -943,12 +976,14 @@ fun SalesMemoScreen(
                             ) {
                                 Text(
                                     text = when {
-                                        previewOutstanding == 0L ->
-                                            "সম্পূর্ণ বিল পরিশোধ হয়েছে — কোনো বাকি থাকছে না (নগদ বিক্রি)।"
+                                        netChangePaisa == 0L ->
+                                            "পূর্ণ নগদ লেনদেন — কাস্টমারের বাকি খাতায় কোনো সারি যোগ হবে না।"
+                                        previewExcessDebtReduction > 0L && selectedCustomer != null ->
+                                            "বিলের চেয়ে বেশি জমা দেওয়ায় নিট -${CurrencyUtils.formatBdt(previewExcessDebtReduction, cur)} '${selectedCustomer.name}'-এর আগের বকেয়া থেকে কমে যাবে।"
                                         selectedCustomer != null ->
-                                            "কম জমা দেওয়ায় ${CurrencyUtils.formatBdt(previewOutstanding, cur)} স্বয়ংক্রিয়ভাবে '${selectedCustomer.name}'-এর বাকির খাতায় যুক্ত হবে।"
+                                            "একটি সারিতে '${selectedCustomer.name}'-এর খাতায় বাকি +${CurrencyUtils.formatBdt(previewOutstanding, cur)} যুক্ত হবে।"
                                         else ->
-                                            "কম জমা দেওয়ায় ${CurrencyUtils.formatBdt(previewOutstanding, cur)} বাকি থাকছে — কাস্টমার বাছাই বা নতুন যোগ করুন।"
+                                            "${CurrencyUtils.formatBdt(previewOutstanding, cur)} বাকি থাকছে — কাস্টমার বাছাই বা নতুন যোগ করুন।"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
@@ -956,7 +991,7 @@ fun SalesMemoScreen(
                                 )
                             }
 
-                            if (needsCustomerForDebt) {
+                            if (needsCustomerForDebt || isOverPaidNoCustomer) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -982,12 +1017,17 @@ fun SalesMemoScreen(
                                         onMessage("সঠিক মোট টাকার পরিমাণ লিখুন")
                                         return@Button
                                     }
-                                    if (isOverPaid) {
-                                        onMessage("জমার পরিমাণ মোট বিলের চেয়ে বেশি হতে পারে না")
+                                    if (isOverPaidNoCustomer) {
+                                        onMessage("আগের বকেয়া পরিশোধের জন্য কাস্টমার নির্বাচন করুন")
+                                        showCustomerPicker = true
+                                        return@Button
+                                    }
+                                    if (isOverPaidBeyondDebt) {
+                                        onMessage("আগের বাকি + বর্তমান বিলের চেয়ে বেশি জমা নেওয়া যাবে না")
                                         return@Button
                                     }
                                     if (needsCustomerForDebt) {
-                                        onMessage("বাকি রাখতে হলে কাস্টমার নির্বাচন করুন অথবা 'পূর্ণ টাকা জমা' চাপুন")
+                                        onMessage("বাকি রাখতে হলে কাস্টমার নির্বাচন করুন অথবা 'পূর্ণ নগদ' চাপুন")
                                         showCustomerPicker = true
                                         return@Button
                                     }
@@ -1003,6 +1043,7 @@ fun SalesMemoScreen(
                                             lineTotalPaisa = subtotalPaisa
                                         )
                                     )
+                                    val submittedPaidPaisa = paidInputPaisa
                                     onCreateMemo(
                                         derivedSaleType,
                                         selectedCustomer?.id,
@@ -1010,10 +1051,11 @@ fun SalesMemoScreen(
                                         walkInAddress,
                                         itemsToSave,
                                         discountPaisa,
-                                        previewPaid,
+                                        submittedPaidPaisa,
                                         notes,
                                         requestToken
                                     ) { saved ->
+                                        createdMemoTotalPaidPaisa = submittedPaidPaisa
                                         createdMemo = saved
                                         items = emptyList()
                                         directBillAmountText = ""
@@ -1023,7 +1065,7 @@ fun SalesMemoScreen(
                                         requestToken = UUID.randomUUID().toString()
                                     }
                                 },
-                                enabled = !isSubmitting && !isOverPaid && subtotalPaisa > 0L,
+                                enabled = !isSubmitting && !isInvalidOverPay && subtotalPaisa > 0L,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("memo_confirm_button")
                             ) {
                                 Text("হিসাব সংরক্ষণ করুন")
@@ -1070,11 +1112,25 @@ fun SalesMemoScreen(
             onDismissRequest = { createdMemo = null },
             title = { Text("বিক্রয় ও বাকি হিসাব সংরক্ষিত") },
             text = {
+                val excessPaid = (createdMemoTotalPaidPaisa - mwi.memo.grandTotalPaisa).coerceAtLeast(0L)
+                val shownPaid = if (excessPaid > 0L) createdMemoTotalPaidPaisa else mwi.memo.paidPaisa
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("ক্রেতা: ${mwi.memo.customerNameSnapshot}", fontWeight = FontWeight.Bold)
                     Text("মোট বিল: ${CurrencyUtils.formatBdt(mwi.memo.grandTotalPaisa, cur)}")
-                    Text("নগদ জমা: ${CurrencyUtils.formatBdt(mwi.memo.paidPaisa, cur)}", color = MaterialTheme.colorScheme.primary)
-                    Text("বকেয়া: ${CurrencyUtils.formatBdt(mwi.memo.outstandingPaisa, cur)}", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                    Text("নগদ জমা: ${CurrencyUtils.formatBdt(shownPaid, cur)}", color = MaterialTheme.colorScheme.primary)
+                    if (excessPaid > 0L) {
+                        Text(
+                            "আগের বকেয়া পরিশোধ: ${CurrencyUtils.formatBdt(excessPaid, cur)}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Text(
+                            "বকেয়া: ${CurrencyUtils.formatBdt(mwi.memo.outstandingPaisa, cur)}",
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             },
             confirmButton = {
